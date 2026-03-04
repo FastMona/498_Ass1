@@ -65,7 +65,21 @@ def _build_model(model_name, arch_config, activation):
     return MLP(arch_config, activation=activation)
 
 
-def _train_any_model(model_name, model, train_loader, val_loader, test_loader, epochs, lr, patience, verbose, optimizer_type):
+def _train_any_model(
+    model_name,
+    model,
+    train_loader,
+    val_loader,
+    test_loader,
+    epochs,
+    lr,
+    patience,
+    verbose,
+    optimizer_type,
+    cpn_kohonen_ratio=None,
+    cpn_optimize_threshold=False,
+    cpn_fixed_threshold=None,
+):
     if _is_cpn_architecture(model_name):
         return train_cpn_model(
             model,
@@ -75,6 +89,9 @@ def _train_any_model(model_name, model, train_loader, val_loader, test_loader, e
             epochs=epochs,
             patience=patience,
             verbose=verbose,
+            kohonen_ratio=cpn_kohonen_ratio,
+            optimize_threshold=cpn_optimize_threshold,
+            fixed_threshold=cpn_fixed_threshold,
         )
     return train_mlp_model(
         model,
@@ -159,6 +176,7 @@ def _collect_fp_fn_points(model_name, model, test_loader):
     model.eval()
     fp_points = []
     fn_points = []
+    threshold = float(getattr(model, "decision_threshold", 0.5)) if _is_cpn_architecture(model_name) else 0.5
     with torch.no_grad():
         for x_batch, y_batch in test_loader:
             outputs = model(x_batch)
@@ -166,7 +184,7 @@ def _collect_fp_fn_points(model_name, model, test_loader):
                 probs = outputs
             else:
                 probs = torch.sigmoid(outputs)
-            predicted = (probs > 0.5).float()
+            predicted = (probs > threshold).float()
             fp_mask = (predicted == 1) & (y_batch == 0)
             fn_mask = (predicted == 0) & (y_batch == 1)
 
@@ -220,6 +238,34 @@ def _read_float(prompt, default, min_value=1e-12):
         return default
 
 
+def _read_ratio(prompt, default):
+    value_str = input(prompt).strip()
+    if not value_str:
+        return default
+    try:
+        value = float(value_str)
+        if value <= 0.0 or value >= 1.0:
+            raise ValueError
+        return value
+    except ValueError:
+        print(f"Invalid value. Using default {default}.")
+        return default
+
+
+def _read_threshold(prompt, default):
+    value_str = input(prompt).strip()
+    if not value_str:
+        return default
+    try:
+        value = float(value_str)
+        if value < 0.0 or value > 1.0:
+            raise ValueError
+        return value
+    except ValueError:
+        print(f"Invalid value. Using default {default}.")
+        return default
+
+
 def _split_percentages(split_params):
     test_pct = split_params["test_split"] * 100
     val_pct = split_params["val_split"] * (1 - split_params["test_split"]) * 100
@@ -266,6 +312,21 @@ def _select_architectures():
     except (ValueError, IndexError):
         print("Invalid input. Using all architectures.")
         return list(ALL_ARCHITECTURES.items())
+
+
+def _apply_cpn_input_mode(architectures, cpn_input_mode):
+    if not cpn_input_mode:
+        return architectures
+
+    updated = []
+    for model_name, arch_config in architectures:
+        if _is_cpn_architecture(model_name):
+            cfg = dict(arch_config)
+            cfg["input_mode"] = cpn_input_mode
+            updated.append((model_name, cfg))
+        else:
+            updated.append((model_name, arch_config))
+    return updated
 
 
 def _select_datasets(dataset_storage, prompt_text="Select dataset(s) [RND, CTR, EDGE] (default ALL): "):
@@ -438,6 +499,7 @@ def _save_training_cache(trained_models, train_histories):
                 "model_type": "CPN" if _is_cpn_architecture(model_name) else "MLP",
                 "architecture": _format_architecture(model_name),
                 "activation": activation,
+                "cpn_input_mode": getattr(model, "input_mode", None) if _is_cpn_architecture(model_name) else None,
                 "state_dict": _serialize_model_state(model),
                 "metrics": {
                     "accuracy": float(history["accuracy"]) if history.get("accuracy") is not None else None,
@@ -535,7 +597,14 @@ def _load_training_cache(dataset_storage):
                     activation = saved_activation.strip().lower()
 
             try:
-                model = _build_model(model_name, ALL_ARCHITECTURES[model_name], activation)
+                arch_config = ALL_ARCHITECTURES[model_name]
+                if _is_cpn_architecture(model_name):
+                    saved_cpn_input_mode = model_payload.get("cpn_input_mode")
+                    if isinstance(saved_cpn_input_mode, str) and saved_cpn_input_mode.strip():
+                        arch_config = dict(arch_config)
+                        arch_config["input_mode"] = saved_cpn_input_mode.strip()
+
+                model = _build_model(model_name, arch_config, activation)
                 model.load_state_dict(_deserialize_model_state(state_dict_payload))
                 model.eval()
             except (RuntimeError, ValueError, TypeError):
@@ -799,6 +868,37 @@ def main():
             print(f"Torch: {torch.__version__}")
             print(f"Device: {get_best_device()}")
             architectures_to_train = _select_architectures()
+            has_cpn = any(_is_cpn_architecture(name) for name, _ in architectures_to_train)
+
+            if has_cpn:
+                cpn_mode_input = input(
+                    "CPN input mode (1: cartesian_raw, 2: cartesian_l2 [default], 3: augmented_unit_sphere, 4: polar_trig): "
+                ).strip().lower()
+                cpn_mode_map = {
+                    "1": "cartesian_raw",
+                    "cartesian_raw": "cartesian_raw",
+                    "raw": "cartesian_raw",
+                    "2": "cartesian_l2",
+                    "cartesian_l2": "cartesian_l2",
+                    "l2": "cartesian_l2",
+                    "": "cartesian_l2",
+                    "3": "augmented_unit_sphere",
+                    "augmented_unit_sphere": "augmented_unit_sphere",
+                    "augmented": "augmented_unit_sphere",
+                    "sphere": "augmented_unit_sphere",
+                    "aug sphere": "augmented_unit_sphere",
+                    "4": "polar_trig",
+                    "polar_trig": "polar_trig",
+                    "polar": "polar_trig",
+                }
+                if cpn_mode_input not in cpn_mode_map:
+                    print("Invalid CPN input mode. Using cartesian_l2.")
+                    cpn_input_mode = "cartesian_l2"
+                else:
+                    cpn_input_mode = cpn_mode_map[cpn_mode_input]
+                architectures_to_train = _apply_cpn_input_mode(architectures_to_train, cpn_input_mode)
+            else:
+                cpn_input_mode = None
 
             epochs = _read_int("Number of epochs (default 100): ", default=100, min_value=1)
 
@@ -840,6 +940,45 @@ def main():
             print(f"Using activation: {activation}")
 
             patience = _read_int("Early stopping patience (default 5): ", default=5, min_value=1)
+
+            if has_cpn:
+                cpn_kohonen_ratio = _read_ratio(
+                    f"CPN kohonen_ratio (0-1, default {CPN_PARAMS.get('kohonen_ratio', 0.6)}): ",
+                    default=float(CPN_PARAMS.get("kohonen_ratio", 0.6)),
+                )
+                threshold_mode = input(
+                    "CPN threshold mode (1: optimize on val [default], 2: fixed value, 3: default 0.5): "
+                ).strip().lower()
+                threshold_mode_map = {
+                    "1": "optimize",
+                    "optimize": "optimize",
+                    "": "optimize",
+                    "2": "fixed",
+                    "fixed": "fixed",
+                    "3": "default",
+                    "default": "default",
+                    "0.5": "default",
+                }
+                if threshold_mode not in threshold_mode_map:
+                    print("Invalid threshold mode. Using optimize.")
+                    threshold_mode_resolved = "optimize"
+                else:
+                    threshold_mode_resolved = threshold_mode_map[threshold_mode]
+
+                if threshold_mode_resolved == "fixed":
+                    cpn_fixed_threshold = _read_threshold("CPN fixed threshold [0,1] (default 0.5): ", default=0.5)
+                    cpn_optimize_threshold = False
+                elif threshold_mode_resolved == "default":
+                    cpn_fixed_threshold = 0.5
+                    cpn_optimize_threshold = False
+                else:
+                    cpn_fixed_threshold = None
+                    cpn_optimize_threshold = True
+            else:
+                cpn_kohonen_ratio = None
+                cpn_optimize_threshold = False
+                cpn_fixed_threshold = None
+
             last_train_config = {
                 "architectures_to_train": architectures_to_train,
                 "epochs": epochs,
@@ -847,6 +986,10 @@ def main():
                 "lr": lr,
                 "activation": activation,
                 "patience": patience,
+                "cpn_input_mode": cpn_input_mode,
+                "cpn_kohonen_ratio": cpn_kohonen_ratio,
+                "cpn_optimize_threshold": cpn_optimize_threshold,
+                "cpn_fixed_threshold": cpn_fixed_threshold,
             }
 
             # Train on all datasets
@@ -878,6 +1021,9 @@ def main():
                         patience=patience,
                         verbose=True,
                         optimizer_type=optimizer_type,
+                        cpn_kohonen_ratio=cpn_kohonen_ratio,
+                        cpn_optimize_threshold=cpn_optimize_threshold,
+                        cpn_fixed_threshold=cpn_fixed_threshold,
                     )
                     train_time_s = train_time_ms / 1000.0
 
@@ -998,6 +1144,12 @@ def main():
                 total_points = 2 * points_per_cat if isinstance(points_per_cat, int) else "?"
                 f.write(f"TRAINING SUMMARY - TOTAL POINTS: {total_points}, {activation.upper()} ACTIVATION - {timestamp}\n")
                 f.write(f"{'='*60}\n")
+                if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
+                    threshold_desc = "optimized_on_validation" if cpn_optimize_threshold else f"fixed={cpn_fixed_threshold}"
+                    f.write(
+                        f"CPN Config: input_mode={cpn_input_mode}, "
+                        f"kohonen_ratio={cpn_kohonen_ratio}, threshold={threshold_desc}\n"
+                    )
                 arch_col_width = 24
                 acc_col_width = 10
 
@@ -1055,6 +1207,11 @@ def main():
             lr = last_train_config["lr"]
             activation = last_train_config["activation"]
             patience = last_train_config["patience"]
+            cpn_kohonen_ratio = last_train_config.get("cpn_kohonen_ratio")
+            cpn_optimize_threshold = last_train_config.get("cpn_optimize_threshold", False)
+            cpn_fixed_threshold = last_train_config.get("cpn_fixed_threshold")
+            cpn_input_mode = last_train_config.get("cpn_input_mode")
+            architectures_to_train = _apply_cpn_input_mode(architectures_to_train, cpn_input_mode)
 
             ordered_datasets = _select_datasets(
                 dataset_storage,
@@ -1066,6 +1223,14 @@ def main():
                 continue
 
             print(f"Using option-3 config -> activation: {activation}, optimizer: {optimizer_type}, lr: {lr}, epochs: {epochs}, patience: {patience}")
+            if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
+                print(
+                    "CPN config -> "
+                    f"input_mode: {cpn_input_mode}, "
+                    f"kohonen_ratio: {cpn_kohonen_ratio}, "
+                    f"optimize_validation_threshold: {cpn_optimize_threshold}, "
+                    f"fixed_threshold: {cpn_fixed_threshold}"
+                )
             print(f"Datasets: {', '.join(ordered_datasets)}")
             print(f"Running {n_runs} Monte Carlo runs starting at seed {base_seed}...")
 
@@ -1112,6 +1277,9 @@ def main():
                             patience=patience,
                             verbose=False,
                             optimizer_type=optimizer_type,
+                            cpn_kohonen_ratio=cpn_kohonen_ratio,
+                            cpn_optimize_threshold=cpn_optimize_threshold,
+                            cpn_fixed_threshold=cpn_fixed_threshold,
                         )
 
                         tn, fp, fn, tp = _confusion_any_model(arch_name, trained_model, run_test_loader)
@@ -1177,6 +1345,12 @@ def main():
                     f"Config: activation={activation}, optimizer={optimizer_type}, lr={lr}, "
                     f"epochs={epochs}, patience={patience}\n"
                 )
+                if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
+                    threshold_desc = "optimized_on_validation" if cpn_optimize_threshold else f"fixed={cpn_fixed_threshold}"
+                    f.write(
+                        f"CPN Config: input_mode={cpn_input_mode}, "
+                        f"kohonen_ratio={cpn_kohonen_ratio}, threshold={threshold_desc}\n"
+                    )
                 f.write(f"Split: test={split_params['test_split']:.2f}, val={split_params['val_split']:.2f} of trainval\n")
                 f.write(f"{'='*80}\n")
                 for row in summary_rows:

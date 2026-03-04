@@ -1,0 +1,54 @@
+============================================================
+INTERLOCKED REGION CLASSIFICATION WITH MLPs + CPNs
+============================================================
+
+Loaded persisted datasets from saved_datasets.json (saved at 2026-02-27 14:29:42).
+Data parameters (active): {'n': 1000, 'noise_std': 0.0, 'seed': 7}
+Sampling method: ALL
+Data split: 64% train / 16% validation / 20% test
+Loaded persisted training weights from saved_trainingsets.json (saved at 2026-02-27 14:57:43).
+Loaded 30 model(s).
+
+============================================================
+MAIN MENU
+============================================================
+1. Create and SaveDatasets
+2. Display Current Dataset
+3. Train and Save Datasets
+4. Single Point Test (enter x, y)
+5. Monte Carlo Training ( 20x opt3-not saved)
+6. Cross-Dataset Comparison
+7. List/Display FP/FN Points (one model)
+8. Training Summary
+9. Cleanup Saved Datasets/Models/test_results
+0. Exit
+============================================================
+Select option (1-9, 0 to exit): 
+Exiting. Goodbye!
+============================================================
+INTERLOCKED REGION CLASSIFICATION WITH MLPs + CPNs
+============================================================
+
+Loaded persisted datasets from saved_datasets.json (saved at 2026-02-27 14:29:42).
+Data parameters (active): {'n': 1000, 'noise_std': 0.0, 'seed': 7}
+Sampling method: ALL
+Data split: 64% train / 16% validation / 20% test
+Loaded persisted training weights from saved_trainingsets.json (saved at 2026-02-27 14:57:43).
+Loaded 30 model(s).
+
+============================================================
+MAIN MENU
+============================================================
+1. Create and SaveDatasets
+2. Display Current Dataset
+3. Train and Save Datasets
+4. Single Point Test (enter x, y)
+5. Monte Carlo Training ( 20x opt3-not saved)
+6. Cross-Dataset Comparison
+7. List/Display FP/FN Points (one model)
+8. Training Summary
+9. Cleanup Saved Datasets/Models/test_results
+0. Exit
+============================================================
+Select option (1-9, 0 to exit): 
+Exiting. Goodbye!

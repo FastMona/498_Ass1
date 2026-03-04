@@ -12,10 +12,10 @@ import torch.nn as nn
 # ============================
 
 CPN_ARCHITECTURES = {
-	"CPN_1": {"n_kohonen": 100, "input_mode": "l2"},
-	"CPN_2": {"n_kohonen": 150, "input_mode": "l2"},
-	"CPN_3": {"n_kohonen": 200, "input_mode": "l2"},
-	"CPN_4": {"n_kohonen": 100, "input_mode": "l2"},
+	"CPN_1": {"n_kohonen": 10, "input_mode": "l2"},
+	"CPN_2": {"n_kohonen": 32, "input_mode": "l2"},
+	"CPN_3": {"n_kohonen": 56, "input_mode": "l2"},
+	"CPN_4": {"n_kohonen": 78, "input_mode": "l2"},
 	"CPN_5": {"n_kohonen": 100, "input_mode": "l2"},
 }
 
@@ -27,13 +27,54 @@ CPN_ARCHITECTURES = {
 CPN_PARAMS = {
 	"input_size": 2,
 	"output_size": 1,
-	"input_mode": "l2",  # "augmented_unit_sphere" or "l2"
+	"input_mode": "l2",  # supports aliases: l2->cartesian_l2
 	"eta_start": 0.35,
 	"eta_end": 0.03,
 	"alpha": 0.08,
 	"kohonen_ratio": 0.6,
 	"patience": 8,
 }
+
+
+CPN_INPUT_MODE_ALIASES = {
+	"cartesian_raw": "cartesian_raw",
+	"raw": "cartesian_raw",
+	"xy": "cartesian_raw",
+	"cartesian_l2": "cartesian_l2",
+	"l2": "cartesian_l2",
+	"augmented_unit_sphere": "augmented_unit_sphere",
+	"augmented": "augmented_unit_sphere",
+	"sphere": "augmented_unit_sphere",
+	"aug_unit_sphere": "augmented_unit_sphere",
+	"polar_trig": "polar_trig",
+	"polar": "polar_trig",
+	"polar_trigonometric": "polar_trig",
+}
+
+
+def _canonicalize_input_mode(input_mode):
+	key = str(input_mode).strip().lower().replace("-", "_").replace(" ", "_")
+	if key in CPN_INPUT_MODE_ALIASES:
+		return CPN_INPUT_MODE_ALIASES[key]
+	valid_modes = sorted({value for value in CPN_INPUT_MODE_ALIASES.values()})
+	raise ValueError(f"input_mode must be one of: {', '.join(valid_modes)}")
+
+
+def _best_threshold_from_probs(probs, y_true, grid_size=101):
+	probs = np.asarray(probs, dtype=np.float32).reshape(-1)
+	y_true = np.asarray(y_true, dtype=np.float32).reshape(-1)
+	if probs.size == 0 or y_true.size == 0:
+		return 0.5
+
+	best_thr = 0.5
+	best_acc = -1.0
+	for thr in np.linspace(0.0, 1.0, max(3, int(grid_size)), dtype=np.float32):
+		pred = (probs > float(thr)).astype(np.float32)
+		acc = float(np.mean(pred == y_true))
+		if acc > best_acc:
+			best_acc = acc
+			best_thr = float(thr)
+	return best_thr
 
 
 def _normalize_rows(array_2d, eps=1e-12):
@@ -69,30 +110,45 @@ class CPN(nn.Module):
 			raise ValueError("This CPN implementation expects 2D Cartesian inputs")
 		if output_size != 1:
 			raise ValueError("This CPN implementation supports binary output only")
-		if input_mode not in {"augmented_unit_sphere", "l2"}:
-			raise ValueError("input_mode must be 'augmented_unit_sphere' or 'l2'")
 
 		self.n_kohonen = int(n_kohonen)
 		self.input_size = int(input_size)
 		self.output_size = int(output_size)
-		self.input_mode = input_mode
+		self.input_mode = _canonicalize_input_mode(input_mode)
 
-		kohonen_dim = 3 if self.input_mode == "augmented_unit_sphere" else 2
+		kohonen_dim_map = {
+			"cartesian_raw": 2,
+			"cartesian_l2": 2,
+			"augmented_unit_sphere": 3,
+			"polar_trig": 3,
+		}
+		kohonen_dim = kohonen_dim_map[self.input_mode]
 		kohonen_init = np.random.normal(0.0, 1.0, (self.n_kohonen, kohonen_dim)).astype(np.float32)
 		kohonen_init = _normalize_rows(kohonen_init)
 		grossberg_init = np.random.uniform(0.45, 0.55, (self.n_kohonen, 1)).astype(np.float32)
 
 		self.kohonen_weights = nn.Parameter(torch.from_numpy(kohonen_init), requires_grad=False)
 		self.grossberg_weights = nn.Parameter(torch.from_numpy(grossberg_init), requires_grad=False)
+		self.decision_threshold = 0.5
 
 	def _preprocess_numpy(self, x_np):
 		x = np.asarray(x_np, dtype=np.float32)
 		if x.ndim == 1:
 			x = x.reshape(1, -1)
 
-		if self.input_mode == "l2":
+		if self.input_mode == "cartesian_raw":
+			return x
+
+		if self.input_mode == "cartesian_l2":
 			x = _normalize_rows(x)
 			return x
+
+		if self.input_mode == "polar_trig":
+			radial = np.linalg.norm(x, axis=1, keepdims=True)
+			radius_safe = np.clip(radial, 1e-12, None)
+			sin_theta = x[:, 1:2] / radius_safe
+			cos_theta = x[:, 0:1] / radius_safe
+			return np.concatenate([radial, sin_theta, cos_theta], axis=1)
 
 		radial = np.linalg.norm(x, axis=1, keepdims=True)
 		scale = np.maximum(radial, 1.0)
@@ -126,6 +182,9 @@ def train_model(
 	patience=8,
 	verbose=True,
 	optimizer_type=None,
+	kohonen_ratio=None,
+	optimize_threshold=False,
+	fixed_threshold=None,
 ):
 	"""
 	Train CPN in two phases:
@@ -148,7 +207,11 @@ def train_model(
 	eta_start = float(CPN_PARAMS.get("eta_start", 0.35))
 	eta_end = float(CPN_PARAMS.get("eta_end", 0.03))
 	alpha = float(CPN_PARAMS.get("alpha", 0.08))
-	ratio = float(CPN_PARAMS.get("kohonen_ratio", 0.6))
+	if kohonen_ratio is None:
+		ratio = float(CPN_PARAMS.get("kohonen_ratio", 0.6))
+	else:
+		ratio = float(kohonen_ratio)
+	ratio = float(np.clip(ratio, 1e-6, 1.0 - 1e-6))
 
 	total_epochs = max(1, int(epochs))
 	kohonen_epochs = max(1, min(total_epochs - 1 if total_epochs > 1 else 1, int(round(total_epochs * ratio))))
@@ -246,6 +309,18 @@ def train_model(
 		val_losses = val_losses[:best_epoch + 1]
 		test_losses = test_losses[:best_epoch + 1]
 
+	if optimize_threshold:
+		val_probs, _ = _predict_with_weights(x_val_prep, kohonen_weights, grossberg_weights)
+		model.decision_threshold = _best_threshold_from_probs(val_probs, y_val)
+		if verbose:
+			print(f"Optimized decision threshold from validation set: {model.decision_threshold:.3f}")
+	elif fixed_threshold is not None:
+		model.decision_threshold = float(np.clip(float(fixed_threshold), 0.0, 1.0))
+		if verbose:
+			print(f"Using fixed decision threshold: {model.decision_threshold:.3f}")
+	else:
+		model.decision_threshold = float(getattr(model, "decision_threshold", 0.5))
+
 	with torch.no_grad():
 		model.kohonen_weights.copy_(torch.from_numpy(kohonen_weights.astype(np.float32)))
 		model.grossberg_weights.copy_(torch.from_numpy(grossberg_weights.astype(np.float32).reshape(-1, 1)))
@@ -259,18 +334,20 @@ def train_model(
 def evaluate_model(model, test_loader):
 	x_test, y_test = _loader_to_numpy(test_loader)
 	x_test_t = torch.from_numpy(x_test.astype(np.float32))
+	threshold = float(getattr(model, "decision_threshold", 0.5))
 	with torch.inference_mode():
 		probs = model(x_test_t).detach().cpu().numpy().reshape(-1)
-	predictions = (probs > 0.5).astype(np.float32)
+	predictions = (probs > threshold).astype(np.float32)
 	return float(np.mean(predictions == y_test))
 
 
 def confusion_counts(model, test_loader):
 	x_test, y_test = _loader_to_numpy(test_loader)
 	x_test_t = torch.from_numpy(x_test.astype(np.float32))
+	threshold = float(getattr(model, "decision_threshold", 0.5))
 	with torch.inference_mode():
 		probs = model(x_test_t).detach().cpu().numpy().reshape(-1)
-	predictions = (probs > 0.5).astype(np.int32)
+	predictions = (probs > threshold).astype(np.int32)
 	y_int = y_test.astype(np.int32)
 
 	tn = int(np.sum((predictions == 0) & (y_int == 0)))
@@ -282,9 +359,10 @@ def confusion_counts(model, test_loader):
 
 def predict(model, x, y):
 	input_tensor = torch.tensor([[x, y]], dtype=torch.float32)
+	threshold = float(getattr(model, "decision_threshold", 0.5))
 	with torch.inference_mode():
 		prob = float(model(input_tensor).item())
-	pred = 1 if prob > 0.5 else 0
+	pred = 1 if prob > threshold else 0
 	confidence = prob if pred == 1 else (1.0 - prob)
 	return pred, confidence
 
@@ -305,6 +383,7 @@ def save_cpn_weights(model, file_prefix="cpn_weights"):
 		"input_size": model.input_size,
 		"output_size": model.output_size,
 		"input_mode": model.input_mode,
+		"decision_threshold": float(getattr(model, "decision_threshold", 0.5)),
 	}
 	with open(meta_path, "wb") as file_obj:
 		pickle.dump(metadata, file_obj)
@@ -328,6 +407,7 @@ def load_cpn_weights(file_prefix="cpn_weights"):
 		output_size=int(metadata["output_size"]),
 		input_mode=str(metadata.get("input_mode", "augmented_unit_sphere")),
 	)
+	model.decision_threshold = float(metadata.get("decision_threshold", 0.5))
 
 	with torch.no_grad():
 		model.kohonen_weights.copy_(torch.from_numpy(arrays["kohonen_weights"].astype(np.float32)))
