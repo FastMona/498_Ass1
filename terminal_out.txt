@@ -1,1 +1,28 @@
+Select option (1-9, 0 to exit): 
+============================================================
+CLEANUP
+============================================================
+Clear test data? (y/n): Clear training data? (y/n): Persisted datasets removed (saved_datasets.json).
+Persisted training weights removed (saved_trainingsets.json).
+Datasets cleared.
+Test data cleared.
+Training data cleared.
 Leave how many last lines? (default 100, range 1-100): 
+terminal_out.txt trimmed to last 10 lines.
+
+============================================================
+MAIN MENU
+============================================================
+1. Create and SaveDatasets
+2. Display Current Dataset
+3. Train and Save Datasets
+4. Single Point Test (enter x, y)
+5. Monte Carlo Training ( 20x opt3-not saved)
+6. Cross-Dataset Comparison
+7. List/Display FP/FN Points (one model)
+8. Training Summary
+9. Cleanup Saved Datasets/Models/terminal_out
+0. Exit
+============================================================
+Select option (1-9, 0 to exit): 
+Exiting. Goodbye!

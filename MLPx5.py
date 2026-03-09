@@ -31,6 +31,9 @@ MLP_PARAMS = {
     "activation": "leaky_relu", # leaky_relu | relu | tanh
 }
 
+APP_FIG_SIZE = (14, 5)
+
+
 def get_best_device():
     """Return the torch device used by this project."""
     return torch.device("cpu")
@@ -197,6 +200,8 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
     train_losses = []
     val_losses = []
     test_losses = []
+    val_f1s = []
+    test_f1s = []
 
     # Early stopping parameters (using validation set)
     best_val_loss = float('inf')
@@ -226,6 +231,7 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
         # Validation phase (for early stopping)
         model.eval()
         val_loss = 0.0
+        val_tp = val_fp = val_fn = 0
         with torch.inference_mode():
             for x_batch, y_batch in val_loader:
                 x_batch = x_batch.to(device, non_blocking=True)
@@ -233,9 +239,18 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
                 outputs = model(x_batch)
                 loss = criterion(outputs, y_batch)
                 val_loss += loss.item()
+            probs = torch.sigmoid(outputs)
+            predicted = (probs > 0.5).float()
+            val_tp += int(((predicted == 1) & (y_batch == 1)).sum().item())
+            val_fp += int(((predicted == 1) & (y_batch == 0)).sum().item())
+            val_fn += int(((predicted == 0) & (y_batch == 1)).sum().item())
 
         val_loss /= len(val_loader)
         val_losses.append(val_loss)
+        val_precision = val_tp / (val_tp + val_fp) if (val_tp + val_fp) > 0 else 0.0
+        val_recall = val_tp / (val_tp + val_fn) if (val_tp + val_fn) > 0 else 0.0
+        val_f1 = (2 * val_precision * val_recall / (val_precision + val_recall)) if (val_precision + val_recall) > 0 else 0.0
+        val_f1s.append(val_f1)
 
         # Early stopping check based on validation loss
         if val_loss < best_val_loss:
@@ -248,6 +263,7 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
 
         # Test phase (final evaluation)
         test_loss = 0.0
+        test_tp = test_fp = test_fn = 0
         with torch.inference_mode():
             for x_batch, y_batch in test_loader:
                 x_batch = x_batch.to(device, non_blocking=True)
@@ -255,9 +271,18 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
                 outputs = model(x_batch)
                 loss = criterion(outputs, y_batch)
                 test_loss += loss.item()
+            probs = torch.sigmoid(outputs)
+            predicted = (probs > 0.5).float()
+            test_tp += int(((predicted == 1) & (y_batch == 1)).sum().item())
+            test_fp += int(((predicted == 1) & (y_batch == 0)).sum().item())
+            test_fn += int(((predicted == 0) & (y_batch == 1)).sum().item())
 
         test_loss /= len(test_loader)
         test_losses.append(test_loss)
+        test_precision = test_tp / (test_tp + test_fp) if (test_tp + test_fp) > 0 else 0.0
+        test_recall = test_tp / (test_tp + test_fn) if (test_tp + test_fn) > 0 else 0.0
+        test_f1 = (2 * test_precision * test_recall / (test_precision + test_recall)) if (test_precision + test_recall) > 0 else 0.0
+        test_f1s.append(test_f1)
 
         if verbose and (epoch + 1) % 10 == 0:
             print(f"Epoch {epoch + 1}/{epochs} - Train: {train_loss:.4f}, Val: {val_loss:.4f}, Test: {test_loss:.4f}")
@@ -281,6 +306,11 @@ def train_model(model, train_loader, val_loader, test_loader, epochs=100, lr=0.0
         train_losses = train_losses[:best_epoch + 1]
         val_losses = val_losses[:best_epoch + 1]
         test_losses = test_losses[:best_epoch + 1]
+        val_f1s = val_f1s[:best_epoch + 1]
+        test_f1s = test_f1s[:best_epoch + 1]
+
+    model.val_f1s = val_f1s
+    model.test_f1s = test_f1s
 
     return model, train_losses, val_losses, test_losses, train_time_ms
 
@@ -365,7 +395,7 @@ def evaluate_model(model, test_loader):
     return correct / total
 
 
-def plot_learning_curves(train_histories, title="Learning Curves", fig=None):
+def plot_learning_curves(train_histories, title="Learning Curves", fig=None, block=True):
     """
     Plot learning curves (train loss vs epochs) for one or more models.
 
@@ -380,9 +410,10 @@ def plot_learning_curves(train_histories, title="Learning Curves", fig=None):
         return None
 
     if fig is None or not plt.fignum_exists(fig.number):
-        fig = plt.figure(figsize=(9, 6))
+        fig = plt.figure(figsize=APP_FIG_SIZE)
     else:
         fig.clf()
+        fig.set_size_inches(*APP_FIG_SIZE, forward=True)
         plt.figure(fig.number)
     for model_name, history in train_histories.items():
         train_losses = history.get("train_losses", [])
@@ -398,8 +429,11 @@ def plot_learning_curves(train_histories, title="Learning Curves", fig=None):
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
-    plt.show(block=False)
-    plt.pause(0.001)
+    if block:
+        plt.show(block=True)
+    else:
+        plt.show(block=False)
+        plt.pause(0.001)
     return fig
 
 

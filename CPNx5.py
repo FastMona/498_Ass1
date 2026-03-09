@@ -232,6 +232,8 @@ def train_model(
 	train_losses = []
 	val_losses = []
 	test_losses = []
+	val_f1s = []
+	test_f1s = []
 
 	best_val_loss = float("inf")
 	best_state = None
@@ -245,6 +247,16 @@ def train_model(
 		g_winners = k_to_g[winners]
 		probs = w_g[g_winners]
 		return probs, winners
+
+	def _f1_from_probs(probs, y_true, threshold=0.5):
+		pred = (np.asarray(probs).reshape(-1) > float(threshold)).astype(np.int32)
+		y = np.asarray(y_true).reshape(-1).astype(np.int32)
+		tp = int(np.sum((pred == 1) & (y == 1)))
+		fp = int(np.sum((pred == 1) & (y == 0)))
+		fn = int(np.sum((pred == 0) & (y == 1)))
+		precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+		recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+		return (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
 
 	start_time = time.perf_counter()
 
@@ -288,6 +300,8 @@ def train_model(
 		train_losses.append(train_loss)
 		val_losses.append(val_loss)
 		test_losses.append(test_loss)
+		val_f1s.append(_f1_from_probs(val_probs, y_val, threshold=0.5))
+		test_f1s.append(_f1_from_probs(test_probs, y_test, threshold=0.5))
 
 		if val_loss < best_val_loss:
 			best_val_loss = val_loss
@@ -322,6 +336,8 @@ def train_model(
 		train_losses = train_losses[:best_epoch + 1]
 		val_losses = val_losses[:best_epoch + 1]
 		test_losses = test_losses[:best_epoch + 1]
+		val_f1s = val_f1s[:best_epoch + 1]
+		test_f1s = test_f1s[:best_epoch + 1]
 
 	if auto_threshold:
 		val_probs, _ = _predict_with_weights(x_val_prep, kohonen_weights, grossberg_weights)
@@ -336,6 +352,9 @@ def train_model(
 	with torch.no_grad():
 		model.kohonen_weights.copy_(torch.from_numpy(kohonen_weights.astype(np.float32)))
 		model.grossberg_weights.copy_(torch.from_numpy(grossberg_weights.astype(np.float32).reshape(-1, 1)))
+
+	model.val_f1s = val_f1s
+	model.test_f1s = test_f1s
 
 	if verbose:
 		print(f"Training time: {train_time_ms / 1000.0:.2f} s")

@@ -6,6 +6,7 @@ from regions import classify_points, get_region_paths, build_c1_boundary
 
 
 _BOUNDARY_RADIUS = 1e-6
+_APP_FIG_SIZE = (14, 5)
 
 
 # ============================
@@ -42,9 +43,16 @@ def _plot_interlocked_region_boundaries(ax):
     ax.plot(seg_x, seg_y, color="tab:orange", lw=2.5, zorder=1)
 
 
-def _plot_three_sampling_methods(rnd_data, ctr_data, edge_data):
+def _plot_three_sampling_methods(rnd_data, ctr_data, edge_data, plot_fig=None, block=False):
     """Plot side-by-side comparison of RND, CTR, and EDGE sampling methods."""
-    _, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(18, 4))
+    created_new = False
+    if plot_fig is None or not plt.fignum_exists(plot_fig.number):
+        plot_fig = plt.figure(figsize=_APP_FIG_SIZE)
+        created_new = True
+    else:
+        plot_fig.clf()
+
+    ax1, ax2, ax3 = plot_fig.subplots(1, 3)
 
     rnd_count = len(rnd_data)
     ctr_count = len(ctr_data)
@@ -101,13 +109,32 @@ def _plot_three_sampling_methods(rnd_data, ctr_data, edge_data):
     ax3.grid(True, alpha=0.3)
     ax3.legend()
 
-    plt.tight_layout()
-    plt.show()
+    plot_fig.tight_layout()
+    # Keep behavior consistent with the interactive CLI loop in dash.py and
+    # keep a persistent figure handle alive across repeated option-2 calls.
+    plt.figure(plot_fig.number)
+    if block:
+        plt.show(block=True)
+    else:
+        if created_new:
+            plt.show(block=False)
+            plt.pause(0.001)
+        else:
+            plot_fig.canvas.draw_idle()
+            plot_fig.canvas.flush_events()
+    return plot_fig
 
 
-def plot_three_datasets_with_fp_fn(dataset_storage, fp_fn_by_dataset):
-    """Plot datasets with FP/FN points overlaid in a new window."""
-    _, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(20, 6))
+def plot_three_datasets_with_fp_fn(dataset_storage, fp_fn_by_dataset, plot_fig=None, block=False):
+    """Plot datasets with FP/FN points overlaid in a persistent window."""
+    created_new = False
+    if plot_fig is None or not plt.fignum_exists(plot_fig.number):
+        plot_fig = plt.figure(figsize=_APP_FIG_SIZE)
+        created_new = True
+    else:
+        plot_fig.clf()
+
+    ax1, ax2, ax3 = plot_fig.subplots(1, 3)
 
     panels = [
         ("RND", dataset_storage.get("RND"), ax1),
@@ -151,10 +178,18 @@ def plot_three_datasets_with_fp_fn(dataset_storage, fp_fn_by_dataset):
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8)
 
-    plt.tight_layout()
-    plt.show(block=False)
-    plt.pause(0.001)
-    return True
+    plot_fig.tight_layout()
+    plt.figure(plot_fig.number)
+    if block:
+        plt.show(block=True)
+    else:
+        if created_new:
+            plt.show(block=False)
+            plt.pause(0.001)
+        else:
+            plot_fig.canvas.draw_idle()
+            plot_fig.canvas.flush_events()
+    return plot_fig
 
 
 # ============================
@@ -347,10 +382,12 @@ DATA_PARAMS = {
 }
 
 
-def plot_dataset(data_points, data_params, active_dataset, plot_fig=None):
+def plot_dataset(data_points, data_params, active_dataset, plot_fig=None, block=True):
     """Plot a single dataset with boundaries and return the figure handle."""
+    created_new = False
     if plot_fig is None or not plt.fignum_exists(plot_fig.number):
-        plot_fig = plt.figure(figsize=(8, 8))
+        plot_fig = plt.figure(figsize=_APP_FIG_SIZE)
+        created_new = True
     else:
         plot_fig.clf()
         plt.figure(plot_fig.number)
@@ -371,8 +408,15 @@ def plot_dataset(data_points, data_params, active_dataset, plot_fig=None):
     plt.grid(True, alpha=0.3)
     plt.legend()
     plt.tight_layout()
-    plt.show(block=False)
-    plt.pause(0.001)
+    if block:
+        plt.show(block=True)
+    else:
+        if created_new:
+            plt.show(block=False)
+            plt.pause(0.001)
+        else:
+            plot_fig.canvas.draw_idle()
+            plot_fig.canvas.flush_events()
     return plot_fig
 
 
@@ -381,22 +425,23 @@ def generate_intertwined_spirals(*args, **kwargs):
     return generate_interlocked_region_data(*args, **kwargs)
 
 
-def plot_three_datasets(dataset_storage, data_params):
-    """Plot RND, CTR, and EDGE datasets side-by-side in one window."""
+def plot_three_datasets(dataset_storage, data_params, plot_fig=None, block=False):
+    """Plot RND, CTR, and EDGE datasets side-by-side in one persistent window."""
     rnd_data = dataset_storage.get("RND")
     ctr_data = dataset_storage.get("CTR")
     edge_data = dataset_storage.get("EDGE")
     if rnd_data is None or ctr_data is None or edge_data is None:
-        return False
+        return None
     rnd_data = rnd_data or []
     ctr_data = ctr_data or []
     edge_data = edge_data or []
-    _plot_three_sampling_methods(
+    return _plot_three_sampling_methods(
         rnd_data,
         ctr_data,
         edge_data,
+        plot_fig=plot_fig,
+        block=block,
     )
-    return True
 
 
 __all__ = [

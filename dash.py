@@ -1,10 +1,12 @@
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 import torch
 import torch.nn as nn
 import numpy as np
 import json
 import sys
 import atexit
+import time
 from pathlib import Path
 from datetime import datetime
 
@@ -41,6 +43,61 @@ DATA_CACHE_PATH = Path("saved_datasets.json")
 TRAINING_CACHE_PATH = Path("saved_trainingsets.json")
 MC_BASE_SEED = 42
 TERMINAL_LOG_PATH = Path("terminal_out.txt")
+APP_FIG_SIZE = (14, 5)
+_ORIGINAL_INPUT = input
+
+
+def _interactive_console_input(prompt=""):
+    """Keep GUI windows responsive while waiting for console input on Windows."""
+    if sys.platform != "win32" or not sys.stdin.isatty() or not plt.get_fignums():
+        return _ORIGINAL_INPUT(prompt)
+
+    try:
+        import msvcrt
+    except ImportError:
+        return _ORIGINAL_INPUT(prompt)
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    buffer = []
+
+    while True:
+        # Pump matplotlib GUI events so windows do not freeze during input.
+        try:
+            plt.pause(0.05)
+        except Exception:
+            time.sleep(0.05)
+
+        if not msvcrt.kbhit():
+            continue
+
+        ch = msvcrt.getwch()
+        if ch in ("\r", "\n"):
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            return "".join(buffer)
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        if ch in ("\b", "\x7f"):
+            if buffer:
+                buffer.pop()
+                sys.stdout.write("\b \b")
+                sys.stdout.flush()
+            continue
+
+        # Ignore special key prefixes (arrows, function keys, etc.).
+        if ch in ("\x00", "\xe0"):
+            _ = msvcrt.getwch()
+            continue
+
+        buffer.append(ch)
+        sys.stdout.write(ch)
+        sys.stdout.flush()
+
+
+# Use the default terminal input because some VS Code terminal hosts do not
+# cooperate with low-level msvcrt reads, which can make the prompt unresponsive.
+input = _ORIGINAL_INPUT
 
 
 class _TeeTextStream:
@@ -692,6 +749,10 @@ def main():
     dataset_storage = {}
     data_points = []
     sampling_method = DATA_PARAMS.get("sampling_method", "ALL")
+    dataset_plot_fig = None
+    training_plot_fig = None
+    training_f1_plot_fig = None
+    fp_fn_plot_fig = None
     last_train_config = None
     last_mc_summary_rows = None
     last_mc_meta = None
@@ -886,7 +947,13 @@ def main():
                 n_train = n_trainval - n_val
                 print(f"  {ds_name}: {total} total ({n_train} train, {n_val} val, {n_test} test)")
             
-            if not plot_three_datasets(dataset_storage, DATA_PARAMS):
+            dataset_plot_fig = plot_three_datasets(
+                dataset_storage,
+                DATA_PARAMS,
+                plot_fig=dataset_plot_fig,
+                block=False,
+            )
+            if dataset_plot_fig is None:
                 print("Missing datasets; recreate datasets first (option 1).")
         elif choice == "3":
             if len(dataset_storage) <= 1:
@@ -967,6 +1034,8 @@ def main():
                         "train_losses": train_losses,
                         "val_losses": val_losses,
                         "test_losses": test_losses,
+                        "val_f1s": list(getattr(trained_model, "val_f1s", [])),
+                        "test_f1s": list(getattr(trained_model, "test_f1s", [])),
                         "train_time_s": train_time_s,
                         "accuracy": None,  # will be set below
                         "cpn_input_mode": getattr(trained_model, "input_mode", None) if _is_cpn_architecture(arch_name) else None,
@@ -1027,7 +1096,14 @@ def main():
 
             ordered_datasets = [name for name in ("RND", "CTR", "EDGE") if name in train_histories]
             if ordered_datasets:
-                fig, axes = plt.subplots(1, len(ordered_datasets), figsize=(6 * len(ordered_datasets), 4))
+                created_loss_fig = False
+                if training_plot_fig is None or not plt.fignum_exists(training_plot_fig.number):
+                    training_plot_fig = plt.figure(figsize=APP_FIG_SIZE)
+                    created_loss_fig = True
+                else:
+                    training_plot_fig.clf()
+
+                axes = training_plot_fig.subplots(1, len(ordered_datasets))
                 if len(ordered_datasets) == 1:
                     axes = [axes]
 
@@ -1065,17 +1141,90 @@ def main():
                         epochs_range = range(1, len(val_losses) + 1)
                         cpn_mode = history.get("cpn_input_mode") if _is_cpn_architecture(model_name) else None
                         arch = _format_architecture_with_mode(model_name, cpn_mode)
-                        ax.plot(epochs_range, val_losses, label=f"{arch}")
+                        if len(val_losses) == 1:
+                            # If training stops after epoch 1, draw a marker so the model
+                            # is still visible on the loss axis and in the legend.
+                            ax.plot(
+                                [1],
+                                [val_losses[0]],
+                                marker="o",
+                                linestyle="None",
+                                label=f"{arch}",
+                            )
+                        else:
+                            ax.plot(epochs_range, val_losses, label=f"{arch}")
                     ax.set_title(f"Validation Loss - {ds_name}")
                     ax.set_xlabel("Epoch")
                     ax.set_ylabel("Loss")
+                    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
                     ax.grid(True, alpha=0.3)
-                    ax.legend(fontsize=8)
+                    handles, labels = ax.get_legend_handles_labels()
+                    if handles:
+                        ax.legend(fontsize=8)
                     if y_min is not None and y_max is not None:
                         ax.set_ylim(y_min, y_max)
-                fig.tight_layout()
-                plt.show(block=False)
-                plt.pause(0.001)
+                training_plot_fig.tight_layout()
+                if created_loss_fig:
+                    plt.figure(training_plot_fig.number)
+                    plt.show(block=False)
+                    plt.pause(0.001)
+                else:
+                    training_plot_fig.canvas.draw_idle()
+                    training_plot_fig.canvas.flush_events()
+
+                created_f1_fig = False
+                if training_f1_plot_fig is None or not plt.fignum_exists(training_f1_plot_fig.number):
+                    training_f1_plot_fig = plt.figure(figsize=APP_FIG_SIZE)
+                    created_f1_fig = True
+                else:
+                    training_f1_plot_fig.clf()
+
+                f1_axes = training_f1_plot_fig.subplots(1, len(ordered_datasets))
+                if len(ordered_datasets) == 1:
+                    f1_axes = [f1_axes]
+
+                for ax, ds_name in zip(f1_axes, ordered_datasets):
+                    histories = train_histories.get(ds_name, {})
+                    if not histories:
+                        continue
+                    for model_name in ALL_ARCHITECTURES:
+                        if model_name not in histories:
+                            continue
+                        history = histories[model_name]
+                        val_f1s = history.get("val_f1s", [])
+                        if not val_f1s:
+                            continue
+                        epochs_range = range(1, len(val_f1s) + 1)
+                        cpn_mode = history.get("cpn_input_mode") if _is_cpn_architecture(model_name) else None
+                        arch = _format_architecture_with_mode(model_name, cpn_mode)
+                        if len(val_f1s) == 1:
+                            ax.plot(
+                                [1],
+                                [val_f1s[0]],
+                                marker="o",
+                                linestyle="None",
+                                label=f"{arch}",
+                            )
+                        else:
+                            ax.plot(epochs_range, val_f1s, label=f"{arch}")
+                    ax.set_title(f"Validation F1 - {ds_name}")
+                    ax.set_xlabel("Epoch")
+                    ax.set_ylabel("F1")
+                    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+                    ax.set_ylim(0.0, 1.2)
+                    ax.grid(True, alpha=0.3)
+                    f1_handles, _ = ax.get_legend_handles_labels()
+                    if f1_handles:
+                        ax.legend(fontsize=8)
+
+                training_f1_plot_fig.tight_layout()
+                if created_f1_fig:
+                    plt.figure(training_f1_plot_fig.number)
+                    plt.show(block=False)
+                    plt.pause(0.001)
+                else:
+                    training_f1_plot_fig.canvas.draw_idle()
+                    training_f1_plot_fig.canvas.flush_events()
 
             print("\nResults are included in terminal_out.txt")
 
@@ -1304,6 +1453,7 @@ def main():
                 print("Invalid input. Please enter valid numbers.")
 
         elif choice == "0":
+            plt.close("all")
             print("\nExiting. Goodbye!")
             break
 
@@ -1464,9 +1614,11 @@ def main():
                 _print_point_list("FN (pred C1, true C2)", fn_points, limit)
 
             if fp_fn_by_dataset:
-                plot_three_datasets_with_fp_fn(
+                fp_fn_plot_fig = plot_three_datasets_with_fp_fn(
                     dataset_storage,
                     fp_fn_by_dataset,
+                    plot_fig=fp_fn_plot_fig,
+                    block=False,
                 )
 
         elif choice == "8":
@@ -1649,6 +1801,10 @@ def main():
                 last_train_config = None
                 last_mc_summary_rows = None
                 last_mc_meta = None
+                dataset_plot_fig = None
+                training_plot_fig = None
+                training_f1_plot_fig = None
+                fp_fn_plot_fig = None
                 plt.close("all")
                 if _delete_dataset_cache():
                     print("Persisted datasets removed (saved_datasets.json).")
@@ -1662,6 +1818,9 @@ def main():
                 last_train_config = None
                 last_mc_summary_rows = None
                 last_mc_meta = None
+                training_plot_fig = None
+                training_f1_plot_fig = None
+                fp_fn_plot_fig = None
                 if _delete_training_cache():
                     print("Persisted training weights removed (saved_trainingsets.json).")
                 print("Training data cleared.")
