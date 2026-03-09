@@ -120,7 +120,7 @@ Based on experimental runs, the following patterns emerged:
 3. **CTR Dataset**: Moderate difficulty (clustered distribution)
 4. **EDGE Dataset**: Most challenging (boundary-focused distribution)
 
-#### Sample Results (from test_results.txt)
+#### Sample Results (from terminal_out.txt)
 
 **High-Quality Run (2026-02-09 09:45:46):**
 
@@ -219,7 +219,7 @@ The project includes comprehensive visualization capabilities:
 ├── data.py              # Data generation and sampling methods
 ├── regions.py           # Geometric region definitions
 ├── MLPx5.py             # MLP architectures and training utilities
-├── test_results.txt     # Saved experimental results
+├── terminal_out.txt     # Saved terminal output (run logs and summaries)
 └── README.md            # This report
 ```
 
@@ -308,7 +308,7 @@ python dash.py
 3. Review learning curves and accuracy metrics
 4. Analyze false positives/negatives
 5. Test cross-dataset generalization
-6. Save results to `test_results.txt`
+6. Review saved output in `terminal_out.txt`
 
 ## References
 

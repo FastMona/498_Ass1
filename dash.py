@@ -4,6 +4,7 @@ import torch.nn as nn
 import numpy as np
 import json
 import sys
+import atexit
 from pathlib import Path
 from datetime import datetime
 
@@ -16,6 +17,7 @@ from data import (
 from MLPx5 import (
     MLP,
     MLP_ARCHITECTURES,
+    MLP_PARAMS,
     get_best_device,
     prepare_data,
     train_model as train_mlp_model,
@@ -27,6 +29,7 @@ from CPNx5 import (
     CPN,
     CPN_ARCHITECTURES,
     CPN_PARAMS,
+    CPN_MODE_SHORT,
     train_model as train_cpn_model,
     evaluate_model as evaluate_cpn_model,
     predict as predict_cpn,
@@ -36,6 +39,64 @@ from CPNx5 import (
 
 DATA_CACHE_PATH = Path("saved_datasets.json")
 TRAINING_CACHE_PATH = Path("saved_trainingsets.json")
+MC_BASE_SEED = 42
+TERMINAL_LOG_PATH = Path("terminal_out.txt")
+
+
+class _TeeTextStream:
+    """Mirror writes to both the original stream and a log file stream."""
+
+    def __init__(self, original_stream, log_stream):
+        self._original_stream = original_stream
+        self._log_stream = log_stream
+
+    def write(self, text):
+        written_original = self._original_stream.write(text)
+        self._log_stream.write(text)
+        return written_original
+
+    def flush(self):
+        self._original_stream.flush()
+        self._log_stream.flush()
+
+    @property
+    def encoding(self):
+        return getattr(self._original_stream, "encoding", "utf-8")
+
+    def isatty(self):
+        return bool(getattr(self._original_stream, "isatty", lambda: False)())
+
+
+def install_terminal_output_logger(log_path=TERMINAL_LOG_PATH):
+    """Redirect stdout/stderr to both console and a workspace log file."""
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+    log_file = open(log_path, mode="a", encoding="utf-8")
+
+    if log_path.exists() and log_path.stat().st_size > 0:
+        log_file.write("\n")
+
+    run_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    command_text = " ".join(sys.argv) if sys.argv else "python"
+    log_file.write(f"Run started: {run_timestamp}\n")
+    log_file.write(f"Command: {command_text}\n")
+    log_file.write("-" * 60 + "\n")
+    log_file.flush()
+
+    sys.stdout = _TeeTextStream(original_stdout, log_file)
+    sys.stderr = _TeeTextStream(original_stderr, log_file)
+
+    def _cleanup():
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
+            log_file.close()
+
+    atexit.register(_cleanup)
+    return log_path
 
 ALL_ARCHITECTURES = {
     **MLP_ARCHITECTURES,
@@ -48,16 +109,24 @@ def _is_cpn_architecture(model_name):
 
 
 def _format_architecture(model_name):
+    return _format_architecture_with_mode(model_name, None)
+
+
+def _format_architecture_with_mode(model_name, cpn_input_mode=None):
     if _is_cpn_architecture(model_name):
         arch = CPN_ARCHITECTURES.get(model_name, {})
-        return f"K={arch.get('n_kohonen', '?')}, mode={arch.get('input_mode', CPN_PARAMS.get('input_mode', 'augmented_unit_sphere'))}"
+        canonical = cpn_input_mode or arch.get('input_mode', '?')
+        short = CPN_MODE_SHORT.get(canonical, canonical)
+        return f"[{arch.get('n_kohonen', '?')}, {arch.get('n_grossberg', arch.get('n_kohonen', '?'))}, {short}]"
     return str(MLP_ARCHITECTURES.get(model_name, []))
 
 
 def _build_model(model_name, arch_config, activation):
     if _is_cpn_architecture(model_name):
+        n_k = int(arch_config.get("n_kohonen", 100))
         return CPN(
-            n_kohonen=int(arch_config.get("n_kohonen", 100)),
+            n_kohonen=n_k,
+            n_grossberg=int(arch_config.get("n_grossberg", n_k)),
             input_size=int(CPN_PARAMS.get("input_size", 2)),
             output_size=int(CPN_PARAMS.get("output_size", 1)),
             input_mode=str(arch_config.get("input_mode", CPN_PARAMS.get("input_mode", "augmented_unit_sphere"))),
@@ -76,8 +145,8 @@ def _train_any_model(
     patience,
     verbose,
     optimizer_type,
-    cpn_kohonen_ratio=None,
-    cpn_optimize_threshold=False,
+    cpn_K_epoch_ratio=None,
+    cpn_auto_threshold=False,
     cpn_fixed_threshold=None,
 ):
     if _is_cpn_architecture(model_name):
@@ -89,8 +158,8 @@ def _train_any_model(
             epochs=epochs,
             patience=patience,
             verbose=verbose,
-            kohonen_ratio=cpn_kohonen_ratio,
-            optimize_threshold=cpn_optimize_threshold,
+            K_epoch_ratio=cpn_K_epoch_ratio,
+            auto_threshold=cpn_auto_threshold,
             fixed_threshold=cpn_fixed_threshold,
         )
     return train_mlp_model(
@@ -293,11 +362,8 @@ def _mean_std_ci(values):
 
 def _select_architectures():
     print("Available architectures:")
-    for i, (name, arch) in enumerate(ALL_ARCHITECTURES.items(), 1):
-        if _is_cpn_architecture(name):
-            print(f"  {i}. {name}: K={arch.get('n_kohonen')}, mode={arch.get('input_mode', CPN_PARAMS.get('input_mode', 'augmented_unit_sphere'))}")
-        else:
-            print(f"  {i}. {name}: {arch}")
+    for i, (name, _arch) in enumerate(ALL_ARCHITECTURES.items(), 1):
+        print(f"  {i}. {name}: {_format_architecture(name)}")
 
     train_choice = input("\nSelect architectures (default 'all', or '1', '1,2,3'): ").strip().lower()
     if train_choice == "all" or train_choice == "":
@@ -312,21 +378,6 @@ def _select_architectures():
     except (ValueError, IndexError):
         print("Invalid input. Using all architectures.")
         return list(ALL_ARCHITECTURES.items())
-
-
-def _apply_cpn_input_mode(architectures, cpn_input_mode):
-    if not cpn_input_mode:
-        return architectures
-
-    updated = []
-    for model_name, arch_config in architectures:
-        if _is_cpn_architecture(model_name):
-            cfg = dict(arch_config)
-            cfg["input_mode"] = cpn_input_mode
-            updated.append((model_name, cfg))
-        else:
-            updated.append((model_name, arch_config))
-    return updated
 
 
 def _select_datasets(dataset_storage, prompt_text="Select dataset(s) [RND, CTR, EDGE] (default ALL): "):
@@ -397,33 +448,7 @@ def _print_training_time_summary(train_histories, dataset_storage, points_per_ca
         row_parts.append(f"{avg_time:9.2f}" if avg_time is not None else f"{'--':>9s}")
         print(" | ".join(row_parts))
 
-    with open("test_results.txt", "a") as f:
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        f.write(f"\n{'='*60}\n")
-        f.write(f"Training Time Summary - {timestamp}\n")
-        f.write(f"POINTS PER CAT: {points_per_cat}\n")
-        f.write(f"{'='*60}\n")
-        f.write(header_line + "\n")
-        f.write("-" * len(header_line) + "\n")
-        for model_name in model_names:
-            arch = _format_architecture(model_name)
-            label = f"{model_name} {arch}"
-            if len(label) > model_col_width:
-                label = label[:model_col_width - 3] + "..."
-            row_parts = [f"{label:{model_col_width}s}"]
-            times = []
-            for ds_name in ordered_datasets:
-                time_s = train_histories.get(ds_name, {}).get(model_name, {}).get("train_time_s")
-                if time_s is None:
-                    row_parts.append(f"{'--':>9s}")
-                else:
-                    row_parts.append(f"{time_s:9.2f}")
-                    times.append(time_s)
-            avg_time = sum(times) / len(times) if times else None
-            row_parts.append(f"{avg_time:9.2f}" if avg_time is not None else f"{'--':>9s}")
-            f.write(" | ".join(row_parts) + "\n")
-
-    print("\nTraining time summary saved to test_results.txt")
+    print("\nTraining time summary is included in terminal_out.txt")
 
 
 def _save_dataset_cache(dataset_storage, active_dataset, sampling_method, data_params):
@@ -497,7 +522,10 @@ def _save_training_cache(trained_models, train_histories):
                 activation = _detect_mlp_activation(model)
             payload["trained_models"][ds_name][model_name] = {
                 "model_type": "CPN" if _is_cpn_architecture(model_name) else "MLP",
-                "architecture": _format_architecture(model_name),
+                "architecture": _format_architecture_with_mode(
+                    model_name,
+                    getattr(model, "input_mode", None) if _is_cpn_architecture(model_name) else None,
+                ),
                 "activation": activation,
                 "cpn_input_mode": getattr(model, "input_mode", None) if _is_cpn_architecture(model_name) else None,
                 "state_dict": _serialize_model_state(model),
@@ -652,9 +680,12 @@ def _delete_training_cache():
 
 
 def main():
+    log_path = install_terminal_output_logger()
+
     print("="*60)
     print("INTERLOCKED REGION CLASSIFICATION WITH MLPs + CPNs")
     print("="*60)
+    print(f"Terminal output logging to: {log_path}")
 
     # Start with empty datasets; user generates via option 1.
     active_dataset = "RND"
@@ -742,7 +773,7 @@ def main():
         print("6. Cross-Dataset Comparison")
         print("7. List/Display FP/FN Points (one model)")
         print("8. Training Summary")        
-        print("9. Cleanup Saved Datasets/Models/test_results")
+        print("9. Cleanup Saved Datasets/Models/terminal_out")
         print("0. Exit")
         print("="*60)
 
@@ -862,122 +893,26 @@ def main():
                 print("\nCreate datasets first (option 1) before training all datasets.")
                 continue
             print("\n" + "="*60)
-            print("TRAIN ON ALL DATASETS")
+            print("TRAIN ON DATASETS")
             print("="*60)
             print(f"Python: {sys.executable}")
             print(f"Torch: {torch.__version__}")
             print(f"Device: {get_best_device()}")
+            selected_datasets = _select_datasets(dataset_storage)
+            if not selected_datasets:
+                print("No datasets available to train on.")
+                continue
             architectures_to_train = _select_architectures()
-            has_cpn = any(_is_cpn_architecture(name) for name, _ in architectures_to_train)
-
-            if has_cpn:
-                cpn_mode_input = input(
-                    "CPN input mode (1: cartesian_raw, 2: cartesian_l2 [default], 3: augmented_unit_sphere, 4: polar_trig): "
-                ).strip().lower()
-                cpn_mode_map = {
-                    "1": "cartesian_raw",
-                    "cartesian_raw": "cartesian_raw",
-                    "raw": "cartesian_raw",
-                    "2": "cartesian_l2",
-                    "cartesian_l2": "cartesian_l2",
-                    "l2": "cartesian_l2",
-                    "": "cartesian_l2",
-                    "3": "augmented_unit_sphere",
-                    "augmented_unit_sphere": "augmented_unit_sphere",
-                    "augmented": "augmented_unit_sphere",
-                    "sphere": "augmented_unit_sphere",
-                    "aug sphere": "augmented_unit_sphere",
-                    "4": "polar_trig",
-                    "polar_trig": "polar_trig",
-                    "polar": "polar_trig",
-                }
-                if cpn_mode_input not in cpn_mode_map:
-                    print("Invalid CPN input mode. Using cartesian_l2.")
-                    cpn_input_mode = "cartesian_l2"
-                else:
-                    cpn_input_mode = cpn_mode_map[cpn_mode_input]
-                architectures_to_train = _apply_cpn_input_mode(architectures_to_train, cpn_input_mode)
-            else:
-                cpn_input_mode = None
 
             epochs = _read_int("Number of epochs (default 100): ", default=100, min_value=1)
-
-
-            optimizer_type_str = input("Optimizer (1: Adam [default], 2: SGD): ").strip().lower()
-            optimizer_type_map = {"1": "adam", "2": "sgd", "adam": "adam", "sgd": "sgd", "": "adam"}
-            if optimizer_type_str not in optimizer_type_map:
-                print("Invalid optimizer. Using Adam.")
-                optimizer_type = "adam"
-            else:
-                optimizer_type = optimizer_type_map[optimizer_type_str]
-
-            if optimizer_type == "adam":
-                lr_default = 0.001
-            else:
-                lr_default = 0.01
-
-            lr = _read_float(f"Learning rate (default {lr_default}): ", default=lr_default, min_value=1e-8)
-            print(f"Selected optimizer: {optimizer_type.upper()} | Learning rate: {lr}")
-
-            activation_str = input(
-                "Hidden activation (1: leaky_relu [default], 2: relu, 3: tanh): "
-            ).strip().lower()
-            activation_map = {
-                "1": "leaky_relu",
-                "2": "relu",
-                "3": "tanh",
-                "relu": "relu",
-                "leaky_relu": "leaky_relu",
-                "leaky relu": "leaky_relu",
-                "tanh": "tanh",
-                "": "",
-            }
-            if activation_str not in activation_map:
-                print("Invalid activation. Using leaky_relu.")
-                activation = "leaky_relu"
-            else:
-                activation = activation_map[activation_str] or "leaky_relu"
-            print(f"Using activation: {activation}")
-
+            optimizer_type = str(MLP_PARAMS.get("optimizer", "adam")).lower()
+            lr = float(MLP_PARAMS.get("lr", 0.001))
+            activation = str(MLP_PARAMS.get("activation", "leaky_relu")).lower()
             patience = _read_int("Early stopping patience (default 5): ", default=5, min_value=1)
 
-            if has_cpn:
-                cpn_kohonen_ratio = _read_ratio(
-                    f"CPN kohonen_ratio (0-1, default {CPN_PARAMS.get('kohonen_ratio', 0.6)}): ",
-                    default=float(CPN_PARAMS.get("kohonen_ratio", 0.6)),
-                )
-                threshold_mode = input(
-                    "CPN threshold mode (1: optimize on val [default], 2: fixed value, 3: default 0.5): "
-                ).strip().lower()
-                threshold_mode_map = {
-                    "1": "optimize",
-                    "optimize": "optimize",
-                    "": "optimize",
-                    "2": "fixed",
-                    "fixed": "fixed",
-                    "3": "default",
-                    "default": "default",
-                    "0.5": "default",
-                }
-                if threshold_mode not in threshold_mode_map:
-                    print("Invalid threshold mode. Using optimize.")
-                    threshold_mode_resolved = "optimize"
-                else:
-                    threshold_mode_resolved = threshold_mode_map[threshold_mode]
-
-                if threshold_mode_resolved == "fixed":
-                    cpn_fixed_threshold = _read_threshold("CPN fixed threshold [0,1] (default 0.5): ", default=0.5)
-                    cpn_optimize_threshold = False
-                elif threshold_mode_resolved == "default":
-                    cpn_fixed_threshold = 0.5
-                    cpn_optimize_threshold = False
-                else:
-                    cpn_fixed_threshold = None
-                    cpn_optimize_threshold = True
-            else:
-                cpn_kohonen_ratio = None
-                cpn_optimize_threshold = False
-                cpn_fixed_threshold = None
+            cpn_K_epoch_ratio = float(CPN_PARAMS.get("K_epoch_ratio", 0.6))
+            cpn_auto_threshold = (str(CPN_PARAMS.get("threshold_mode", "auto")).lower() == "auto")
+            cpn_fixed_threshold = None if cpn_auto_threshold else 0.5
 
             last_train_config = {
                 "architectures_to_train": architectures_to_train,
@@ -986,16 +921,15 @@ def main():
                 "lr": lr,
                 "activation": activation,
                 "patience": patience,
-                "cpn_input_mode": cpn_input_mode,
-                "cpn_kohonen_ratio": cpn_kohonen_ratio,
-                "cpn_optimize_threshold": cpn_optimize_threshold,
+                "cpn_K_epoch_ratio": cpn_K_epoch_ratio,
+                "cpn_auto_threshold": cpn_auto_threshold,
                 "cpn_fixed_threshold": cpn_fixed_threshold,
             }
 
-            # Train on all datasets
+            # Train on selected datasets
             all_results = {}  # {dataset: {model_name: accuracy}}
             trainable_datasets = []
-            for ds_name in dataset_storage.keys():
+            for ds_name in selected_datasets:
                 if not train_loaders.get(ds_name):
                     print(f"\n{'='*60}")
                     print(f"Skipping {ds_name} dataset (0 samples)")
@@ -1008,7 +942,8 @@ def main():
                 all_results[ds_name] = {}
 
                 for arch_name, arch_config in architectures_to_train:
-                    print(f"\n  Training {arch_name}: {_format_architecture(arch_name)}...")
+                    display_mode = arch_config.get("input_mode") if _is_cpn_architecture(arch_name) else None
+                    print(f"\n  Training {arch_name}: {_format_architecture_with_mode(arch_name, display_mode)}...")
                     model = _build_model(arch_name, arch_config, activation)
                     trained_model, train_losses, val_losses, test_losses, train_time_ms = _train_any_model(
                         arch_name,
@@ -1021,8 +956,8 @@ def main():
                         patience=patience,
                         verbose=True,
                         optimizer_type=optimizer_type,
-                        cpn_kohonen_ratio=cpn_kohonen_ratio,
-                        cpn_optimize_threshold=cpn_optimize_threshold,
+                        cpn_K_epoch_ratio=cpn_K_epoch_ratio,
+                        cpn_auto_threshold=cpn_auto_threshold,
                         cpn_fixed_threshold=cpn_fixed_threshold,
                     )
                     train_time_s = train_time_ms / 1000.0
@@ -1034,14 +969,12 @@ def main():
                         "test_losses": test_losses,
                         "train_time_s": train_time_s,
                         "accuracy": None,  # will be set below
+                        "cpn_input_mode": getattr(trained_model, "input_mode", None) if _is_cpn_architecture(arch_name) else None,
                     }
 
                     if _is_cpn_architecture(arch_name):
-                        kohonen_weight_count = int(trained_model.kohonen_weights.numel())
-                        grossberg_weight_count = int(trained_model.grossberg_weights.numel())
-                        print("    Parameters saved:")
-                        print(f"      Kohonen weights:  {kohonen_weight_count}")
-                        print(f"      Grossberg weights:{grossberg_weight_count}")
+                        total_params = int(trained_model.kohonen_weights.numel() + trained_model.grossberg_weights.numel())
+                        print(f"    Total parameters saved: {total_params}")
                     else:
                         total_params = sum(param.numel() for param in trained_model.parameters())
                         print(f"    Total parameters saved: {total_params}")
@@ -1081,8 +1014,10 @@ def main():
                 print(header_line)
                 print("-" * len(header_line))
 
-                for arch_name, _arch_config in architectures_to_train:
-                    row_parts = [f"{_format_architecture(arch_name):{arch_col_width}s}"]
+                for arch_name, arch_config in architectures_to_train:
+                    display_mode = arch_config.get("input_mode") if _is_cpn_architecture(arch_name) else None
+                    arch_label = _format_architecture_with_mode(arch_name, display_mode)
+                    row_parts = [f"{arch_label:{arch_col_width}s}"]
                     for ds_name in trainable_datasets:
                         acc = all_results[ds_name][arch_name]
                         row_parts.append(f"{acc * 100:9.2f}%")
@@ -1099,8 +1034,10 @@ def main():
                 all_val_losses = []
                 for ds_name in ordered_datasets:
                     histories = train_histories.get(ds_name, {})
-                    for history in histories.values():
-                        val_losses = history.get("val_losses", [])
+                    for model_name in ALL_ARCHITECTURES:
+                        if model_name not in histories:
+                            continue
+                        val_losses = histories[model_name].get("val_losses", [])
                         if val_losses:
                             all_val_losses.extend(val_losses)
 
@@ -1118,12 +1055,16 @@ def main():
                     histories = train_histories.get(ds_name, {})
                     if not histories:
                         continue
-                    for model_name, history in histories.items():
+                    for model_name in ALL_ARCHITECTURES:
+                        if model_name not in histories:
+                            continue
+                        history = histories[model_name]
                         val_losses = history.get("val_losses", [])
                         if not val_losses:
                             continue
                         epochs_range = range(1, len(val_losses) + 1)
-                        arch = _format_architecture(model_name)
+                        cpn_mode = history.get("cpn_input_mode") if _is_cpn_architecture(model_name) else None
+                        arch = _format_architecture_with_mode(model_name, cpn_mode)
                         ax.plot(epochs_range, val_losses, label=f"{arch}")
                     ax.set_title(f"Validation Loss - {ds_name}")
                     ax.set_xlabel("Epoch")
@@ -1136,38 +1077,7 @@ def main():
                 plt.show(block=False)
                 plt.pause(0.001)
 
-            # Save to file
-            with open('test_results.txt', 'a') as f:
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                f.write(f"\n{'='*60}\n")
-                points_per_cat = DATA_PARAMS.get("n", "?")
-                total_points = 2 * points_per_cat if isinstance(points_per_cat, int) else "?"
-                f.write(f"TRAINING SUMMARY - TOTAL POINTS: {total_points}, {activation.upper()} ACTIVATION - {timestamp}\n")
-                f.write(f"{'='*60}\n")
-                if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
-                    threshold_desc = "optimized_on_validation" if cpn_optimize_threshold else f"fixed={cpn_fixed_threshold}"
-                    f.write(
-                        f"CPN Config: input_mode={cpn_input_mode}, "
-                        f"kohonen_ratio={cpn_kohonen_ratio}, threshold={threshold_desc}\n"
-                    )
-                arch_col_width = 24
-                acc_col_width = 10
-
-                header_parts = [f"{'Architecture':{arch_col_width}s}"]
-                for ds_name in dataset_storage.keys():
-                    header_parts.append(f"{ds_name} %".center(acc_col_width))
-                header_line = " | ".join(header_parts)
-                f.write(header_line + "\n")
-                f.write("-" * len(header_line) + "\n")
-                for arch_name, _arch_config in architectures_to_train:
-                    row_parts = [f"{_format_architecture(arch_name):{arch_col_width}s}"]
-                    for ds_name in dataset_storage.keys():
-                        acc = all_results[ds_name][arch_name]
-                        row_parts.append(f"{acc * 100:9.2f}%")
-                    f.write(" | ".join(row_parts) + "\n")
-                    # Remove P/R/S/F1 and duplicate train time row from file output
-
-            print("\nResults saved to test_results.txt")
+            print("\nResults are included in terminal_out.txt")
 
             if _save_training_cache(trained_models, train_histories):
                 print(
@@ -1195,7 +1105,7 @@ def main():
             print(f"Torch: {torch.__version__}")
             print(f"Device: {get_best_device()}")
             n_runs = _read_int("Number of Monte Carlo runs (default 20): ", default=20, min_value=2)
-            base_seed = _read_int("Base random seed (default 42): ", default=42, min_value=0)
+            base_seed = MC_BASE_SEED
 
             print("\nSelect architectures for Monte Carlo runs:")
             architectures_to_train = _select_architectures()
@@ -1207,11 +1117,9 @@ def main():
             lr = last_train_config["lr"]
             activation = last_train_config["activation"]
             patience = last_train_config["patience"]
-            cpn_kohonen_ratio = last_train_config.get("cpn_kohonen_ratio")
-            cpn_optimize_threshold = last_train_config.get("cpn_optimize_threshold", False)
+            cpn_K_epoch_ratio = last_train_config.get("cpn_K_epoch_ratio")
+            cpn_auto_threshold = last_train_config.get("cpn_auto_threshold", False)
             cpn_fixed_threshold = last_train_config.get("cpn_fixed_threshold")
-            cpn_input_mode = last_train_config.get("cpn_input_mode")
-            architectures_to_train = _apply_cpn_input_mode(architectures_to_train, cpn_input_mode)
 
             ordered_datasets = _select_datasets(
                 dataset_storage,
@@ -1226,9 +1134,8 @@ def main():
             if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
                 print(
                     "CPN config -> "
-                    f"input_mode: {cpn_input_mode}, "
-                    f"kohonen_ratio: {cpn_kohonen_ratio}, "
-                    f"optimize_validation_threshold: {cpn_optimize_threshold}, "
+                    f"K_epoch_ratio: {cpn_K_epoch_ratio}, "
+                    f"auto_threshold: {cpn_auto_threshold}, "
                     f"fixed_threshold: {cpn_fixed_threshold}"
                 )
             print(f"Datasets: {', '.join(ordered_datasets)}")
@@ -1277,8 +1184,8 @@ def main():
                             patience=patience,
                             verbose=False,
                             optimizer_type=optimizer_type,
-                            cpn_kohonen_ratio=cpn_kohonen_ratio,
-                            cpn_optimize_threshold=cpn_optimize_threshold,
+                            cpn_K_epoch_ratio=cpn_K_epoch_ratio,
+                            cpn_auto_threshold=cpn_auto_threshold,
                             cpn_fixed_threshold=cpn_fixed_threshold,
                         )
 
@@ -1294,9 +1201,9 @@ def main():
                         metrics["f1"].append(f1)
                         metrics["train_time_s"].append(train_time_ms / 1000.0)
 
-            print("\n" + "="*60)
+            print("\n" + "="*154)
             print("MONTE CARLO SUMMARY (MEAN ± STD, 95% CI OF MEAN)")
-            print("="*60)
+            print("="*154)
             print(f"{'Dataset':7s} | {'Architecture':20s} | {'Acc%':>16s} | {'P':>16s} | {'R':>16s} | {'S':>16s} | {'F1':>16s} | {'Time(s)':>16s}")
             print("-" * 154)
 
@@ -1336,34 +1243,6 @@ def main():
                         "time": (t_mean, t_std, t_ci),
                     })
 
-            with open('test_results.txt', 'a') as f:
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                f.write(f"\n{'='*80}\n")
-                f.write(f"MONTE CARLO SUMMARY - {timestamp}\n")
-                f.write(f"Runs: {n_runs}, Base seed: {base_seed}\n")
-                f.write(
-                    f"Config: activation={activation}, optimizer={optimizer_type}, lr={lr}, "
-                    f"epochs={epochs}, patience={patience}\n"
-                )
-                if any(_is_cpn_architecture(name) for name, _ in architectures_to_train):
-                    threshold_desc = "optimized_on_validation" if cpn_optimize_threshold else f"fixed={cpn_fixed_threshold}"
-                    f.write(
-                        f"CPN Config: input_mode={cpn_input_mode}, "
-                        f"kohonen_ratio={cpn_kohonen_ratio}, threshold={threshold_desc}\n"
-                    )
-                f.write(f"Split: test={split_params['test_split']:.2f}, val={split_params['val_split']:.2f} of trainval\n")
-                f.write(f"{'='*80}\n")
-                for row in summary_rows:
-                    f.write(
-                        f"{row['dataset']} {row['architecture']} | "
-                        f"Acc={row['acc'][0]*100:.2f}±{row['acc'][1]*100:.2f} (95%CI ±{row['acc'][2]*100:.2f}) | "
-                        f"P={row['p'][0]:.3f}±{row['p'][1]:.3f} (95%CI ±{row['p'][2]:.3f}) | "
-                        f"R={row['r'][0]:.3f}±{row['r'][1]:.3f} (95%CI ±{row['r'][2]:.3f}) | "
-                        f"S={row['s'][0]:.3f}±{row['s'][1]:.3f} (95%CI ±{row['s'][2]:.3f}) | "
-                        f"F1={row['f1'][0]:.3f}±{row['f1'][1]:.3f} (95%CI ±{row['f1'][2]:.3f}) | "
-                        f"Time={row['time'][0]:.2f}±{row['time'][1]:.2f}s (95%CI ±{row['time'][2]:.2f}s)\n"
-                    )
-
             last_mc_summary_rows = summary_rows
             last_mc_meta = {
                 "n_runs": n_runs,
@@ -1375,7 +1254,7 @@ def main():
                 "patience": patience,
             }
 
-            print("\nMonte Carlo summary saved to test_results.txt")
+            print("\nMonte Carlo summary is included in terminal_out.txt")
 
         elif choice == "4":
             if not any(any(models.values()) for models in trained_models.values()):
@@ -1488,26 +1367,7 @@ def main():
                     print(f"{acc*100:9.2f}% | ", end="")
                 print()
 
-            # Save to file
-            with open('test_results.txt', 'a') as f:
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                f.write(f"\n{'='*60}\n")
-                f.write(f"Cross-Dataset Comparison - {timestamp}\n")
-                f.write(f"Models trained on: {source_ds}\n")
-                f.write(f"{'='*60}\n")
-                f.write(f"{'Architecture':24s} | ")
-                for test_ds in dataset_storage.keys():
-                    f.write(f"{test_ds:^10s} | ")
-                f.write("\n" + "-"*70 + "\n")
-                for model_name in available_models:
-                    hidden_layers = _format_architecture(model_name)
-                    f.write(f"{str(hidden_layers):24s} | ")
-                    for test_ds in dataset_storage.keys():
-                        acc = cross_results[model_name][test_ds]
-                        f.write(f"{acc*100:9.2f}% | ")
-                    f.write("\n")
-
-            print("\nResults saved to test_results.txt")
+            print("\nResults are included in terminal_out.txt")
 
         elif choice == "7":
             if not any(any(models.values()) for models in trained_models.values()):
@@ -1618,8 +1478,11 @@ def main():
             if not ordered_datasets:
                 print("No datasets available. Create datasets first (option 1).")
                 continue
+            print("\nSelect architectures for summary:")
+            selected_archs = _select_architectures()
+            selected_arch_names = [name for name, _ in selected_archs]
             model_names = [
-                name for name in ALL_ARCHITECTURES.keys()
+                name for name in selected_arch_names
                 if any(name in train_histories.get(ds, {}) for ds in ordered_datasets)
             ]
             if not model_names:
@@ -1706,7 +1569,7 @@ def main():
                     if _is_cpn_architecture(model_name):
                         kohonen_weight_count = int(model_for_params.kohonen_weights.numel())
                         grossberg_weight_count = int(model_for_params.grossberg_weights.numel())
-                        param_text = f"K:{kohonen_weight_count:,} G:{grossberg_weight_count:,}"
+                        param_text = f"{(kohonen_weight_count + grossberg_weight_count):,}"
                     else:
                         param_text = f"{sum(param.numel() for param in model_for_params.parameters()):,}"
                 line = f"{str(arch):{arch_col_width}s} | {param_text:>{param_col_width}s}"
@@ -1742,65 +1605,29 @@ def main():
                 print(line)
                 prsf1_table_lines.append(line)
 
-            # Write all tables to test_results.txt
-            with open('test_results.txt', 'a') as f:
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                f.write(f"\n{'='*60}\n")
-                f.write(f"TRAINING SUMMARY - {timestamp}\n")
-                f.write(f"{'='*60}\n")
-                f.write("\nACCURACY TABLE\n")
-                for line in accuracy_table_lines:
-                    f.write(line + "\n")
-                f.write("\nCPU TIME TABLE\n")
-                for line in cpu_time_table_lines:
-                    f.write(line + "\n")
-                f.write("\nPARAMETER COUNT TABLE\n")
-                for line in param_table_lines:
-                    f.write(line + "\n")
-                f.write("\nP/R/S/F1 TABLE\n")
-                for line in prsf1_table_lines:
-                    f.write(line + "\n")
-
-                if last_mc_summary_rows and last_mc_meta:
-                    print("\n" + "="*60)
-                    print("MONTE CARLO SNAPSHOT (FROM OPTION 8)")
-                    print("="*60)
+            if last_mc_summary_rows and last_mc_meta:
+                print("\n" + "="*60)
+                print("MONTE CARLO SNAPSHOT (FROM OPTION 8)")
+                print("="*60)
+                print(
+                    f"Runs: {last_mc_meta['n_runs']}, Base seed: {last_mc_meta['base_seed']}, "
+                    f"Act: {last_mc_meta['activation']}, Opt: {last_mc_meta['optimizer_type']}, "
+                    f"LR: {last_mc_meta['lr']}, Epochs: {last_mc_meta['epochs']}, Patience: {last_mc_meta['patience']}"
+                )
+                print(f"{'Dataset':7s} | {'Architecture':20s} | {'Acc%':>16s} | {'F1':>16s} | {'Time(s)':>16s}")
+                print("-" * 92)
+                for row in last_mc_summary_rows:
+                    arch_label = row["architecture"]
+                    if len(arch_label) > 20:
+                        arch_label = arch_label[:17] + "..."
                     print(
-                        f"Runs: {last_mc_meta['n_runs']}, Base seed: {last_mc_meta['base_seed']}, "
-                        f"Act: {last_mc_meta['activation']}, Opt: {last_mc_meta['optimizer_type']}, "
-                        f"LR: {last_mc_meta['lr']}, Epochs: {last_mc_meta['epochs']}, Patience: {last_mc_meta['patience']}"
+                        f"{row['dataset']:7s} | {arch_label:20s} | "
+                        f"{row['acc'][0]*100:6.2f}±{row['acc'][1]*100:5.2f} | "
+                        f"{row['f1'][0]:6.3f}±{row['f1'][1]:5.3f} | "
+                        f"{row['time'][0]:6.2f}±{row['time'][1]:5.2f}"
                     )
-                    print(f"{'Dataset':7s} | {'Architecture':20s} | {'Acc%':>16s} | {'F1':>16s} | {'Time(s)':>16s}")
-                    print("-" * 92)
-                    for row in last_mc_summary_rows:
-                        arch_label = row["architecture"]
-                        if len(arch_label) > 20:
-                            arch_label = arch_label[:17] + "..."
-                        print(
-                            f"{row['dataset']:7s} | {arch_label:20s} | "
-                            f"{row['acc'][0]*100:6.2f}±{row['acc'][1]*100:5.2f} | "
-                            f"{row['f1'][0]:6.3f}±{row['f1'][1]:5.3f} | "
-                            f"{row['time'][0]:6.2f}±{row['time'][1]:5.2f}"
-                        )
 
-                    f.write("\nMONTE CARLO SNAPSHOT (FROM OPTION 8)\n")
-                    f.write(
-                        f"Runs: {last_mc_meta['n_runs']}, Base seed: {last_mc_meta['base_seed']}, "
-                        f"Act: {last_mc_meta['activation']}, Opt: {last_mc_meta['optimizer_type']}, "
-                        f"LR: {last_mc_meta['lr']}, Epochs: {last_mc_meta['epochs']}, Patience: {last_mc_meta['patience']}\n"
-                    )
-                    f.write(f"{'Dataset':7s} | {'Architecture':20s} | {'Acc%':>16s} | {'F1':>16s} | {'Time(s)':>16s}\n")
-                    f.write("-" * 92 + "\n")
-                    for row in last_mc_summary_rows:
-                        arch_label = row["architecture"]
-                        if len(arch_label) > 20:
-                            arch_label = arch_label[:17] + "..."
-                        f.write(
-                            f"{row['dataset']:7s} | {arch_label:20s} | "
-                            f"{row['acc'][0]*100:6.2f}±{row['acc'][1]*100:5.2f} | "
-                            f"{row['f1'][0]:6.3f}±{row['f1'][1]:5.3f} | "
-                            f"{row['time'][0]:6.2f}±{row['time'][1]:5.2f}\n"
-                        )
+            print("\nSummary is included in terminal_out.txt")
 
         elif choice == "9":
             print("\n" + "="*60)
@@ -1839,15 +1666,15 @@ def main():
                     print("Persisted training weights removed (saved_trainingsets.json).")
                 print("Training data cleared.")
 
-            results_path = Path("test_results.txt")
+            results_path = TERMINAL_LOG_PATH
             if results_path.exists():
-                keep_str = input("Leave how many last lines? (default 1, max 100): ").strip()
-                keep_lines = 1
+                keep_str = input("Leave how many last lines? (default 100, range 1-100): ").strip()
+                keep_lines = 100
                 if keep_str:
                     try:
                         keep_lines = int(keep_str)
                     except ValueError:
-                        keep_lines = 1
+                        keep_lines = 100
                 keep_lines = max(1, min(100, keep_lines))
 
                 try:
@@ -1859,9 +1686,9 @@ def main():
                         lines = results_path.read_text(encoding="utf-8", errors="replace").splitlines()
                 remaining = lines[-keep_lines:] if lines else []
                 results_path.write_text("\n".join(remaining) + ("\n" if remaining else ""), encoding="utf-8")
-                print(f"test_results.txt trimmed to last {keep_lines} lines.")
+                print(f"terminal_out.txt trimmed to last {keep_lines} lines.")
             else:
-                print("test_results.txt not found; nothing to trim.")
+                print("terminal_out.txt not found; nothing to trim.")
 
         else:
             print("Invalid option. Please select 0-9.")

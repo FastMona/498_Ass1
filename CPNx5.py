@@ -12,11 +12,12 @@ import torch.nn as nn
 # ============================
 
 CPN_ARCHITECTURES = {
-	"CPN_1": {"n_kohonen": 10, "input_mode": "l2"},
-	"CPN_2": {"n_kohonen": 32, "input_mode": "l2"},
-	"CPN_3": {"n_kohonen": 56, "input_mode": "l2"},
-	"CPN_4": {"n_kohonen": 78, "input_mode": "l2"},
-	"CPN_5": {"n_kohonen": 100, "input_mode": "l2"},
+	# n_kohonen (K) must be > n_grossberg (G); input_mode: L2 | C | AUS | P
+	"CPN_1": {"n_kohonen": 12,  "n_grossberg": 3,  "input_mode": "L2"},
+	"CPN_2": {"n_kohonen":64,  "n_grossberg": 16,  "input_mode": "L2"},
+	"CPN_3": {"n_kohonen": 64,  "n_grossberg": 16,  "input_mode": "C"},
+	"CPN_4": {"n_kohonen": 64,  "n_grossberg": 16, "input_mode": "AUS"},
+	"CPN_5": {"n_kohonen": 64, "n_grossberg": 16, "input_mode": "P"},
 }
 
 
@@ -27,37 +28,38 @@ CPN_ARCHITECTURES = {
 CPN_PARAMS = {
 	"input_size": 2,
 	"output_size": 1,
-	"input_mode": "l2",  # supports aliases: l2->cartesian_l2
 	"eta_start": 0.35,
 	"eta_end": 0.03,
 	"alpha": 0.08,
-	"kohonen_ratio": 0.6,
-	"patience": 8,
+	"K_epoch_ratio": 0.6,
+	"threshold_mode": "auto",  # auto | fixed
 }
 
 
 CPN_INPUT_MODE_ALIASES = {
-	"cartesian_raw": "cartesian_raw",
-	"raw": "cartesian_raw",
-	"xy": "cartesian_raw",
-	"cartesian_l2": "cartesian_l2",
+	"c": "cartesian_raw",
 	"l2": "cartesian_l2",
-	"augmented_unit_sphere": "augmented_unit_sphere",
-	"augmented": "augmented_unit_sphere",
-	"sphere": "augmented_unit_sphere",
-	"aug_unit_sphere": "augmented_unit_sphere",
-	"polar_trig": "polar_trig",
-	"polar": "polar_trig",
-	"polar_trigonometric": "polar_trig",
+	"aus": "augmented_unit_sphere",
+	"p": "polar_trig",
+}
+
+CPN_MODE_SHORT = {
+	"cartesian_raw": "C",
+	"cartesian_l2": "L2",
+	"augmented_unit_sphere": "AUS",
+	"polar_trig": "P",
 }
 
 
 def _canonicalize_input_mode(input_mode):
 	key = str(input_mode).strip().lower().replace("-", "_").replace(" ", "_")
+	canonical_modes = set(CPN_INPUT_MODE_ALIASES.values())
+	if key in canonical_modes:
+		return key
 	if key in CPN_INPUT_MODE_ALIASES:
 		return CPN_INPUT_MODE_ALIASES[key]
-	valid_modes = sorted({value for value in CPN_INPUT_MODE_ALIASES.values()})
-	raise ValueError(f"input_mode must be one of: {', '.join(valid_modes)}")
+	valid = sorted(CPN_INPUT_MODE_ALIASES.keys())
+	raise ValueError(f"input_mode must be one of: {', '.join(valid)}")
 
 
 def _best_threshold_from_probs(probs, y_true, grid_size=101):
@@ -101,7 +103,7 @@ class CPN(nn.Module):
 	  Input -> Kohonen (competitive winner-take-all) -> Grossberg output (binary target mapping)
 	"""
 
-	def __init__(self, n_kohonen=100, input_size=2, output_size=1, input_mode="augmented_unit_sphere"):
+	def __init__(self, n_kohonen=100, n_grossberg=None, input_size=2, output_size=1, input_mode="augmented_unit_sphere"):
 		super(CPN, self).__init__()
 
 		if n_kohonen <= 0:
@@ -110,8 +112,13 @@ class CPN(nn.Module):
 			raise ValueError("This CPN implementation expects 2D Cartesian inputs")
 		if output_size != 1:
 			raise ValueError("This CPN implementation supports binary output only")
+		if n_grossberg is None:
+			n_grossberg = n_kohonen
+		if n_grossberg <= 0:
+			raise ValueError("n_grossberg must be positive")
 
 		self.n_kohonen = int(n_kohonen)
+		self.n_grossberg = int(n_grossberg)
 		self.input_size = int(input_size)
 		self.output_size = int(output_size)
 		self.input_mode = _canonicalize_input_mode(input_mode)
@@ -125,10 +132,12 @@ class CPN(nn.Module):
 		kohonen_dim = kohonen_dim_map[self.input_mode]
 		kohonen_init = np.random.normal(0.0, 1.0, (self.n_kohonen, kohonen_dim)).astype(np.float32)
 		kohonen_init = _normalize_rows(kohonen_init)
-		grossberg_init = np.random.uniform(0.45, 0.55, (self.n_kohonen, 1)).astype(np.float32)
+		grossberg_init = np.random.uniform(0.45, 0.55, (self.n_grossberg, 1)).astype(np.float32)
+		k_to_g = (np.arange(self.n_kohonen, dtype=np.int64) % self.n_grossberg)
 
 		self.kohonen_weights = nn.Parameter(torch.from_numpy(kohonen_init), requires_grad=False)
 		self.grossberg_weights = nn.Parameter(torch.from_numpy(grossberg_init), requires_grad=False)
+		self.register_buffer("kohonen_to_grossberg", torch.from_numpy(k_to_g))
 		self.decision_threshold = 0.5
 
 	def _preprocess_numpy(self, x_np):
@@ -169,7 +178,9 @@ class CPN(nn.Module):
 
 	def forward(self, x):
 		winners = self.winner_indices(x)
-		return self.grossberg_weights[winners]
+		g_map = getattr(self, "kohonen_to_grossberg")
+		g_winners = g_map[winners]
+		return self.grossberg_weights[g_winners]
 
 
 def train_model(
@@ -182,8 +193,8 @@ def train_model(
 	patience=8,
 	verbose=True,
 	optimizer_type=None,
-	kohonen_ratio=None,
-	optimize_threshold=False,
+	K_epoch_ratio=None,
+	auto_threshold=False,
 	fixed_threshold=None,
 ):
 	"""
@@ -203,14 +214,15 @@ def train_model(
 
 	kohonen_weights = model.kohonen_weights.detach().cpu().numpy().copy()
 	grossberg_weights = model.grossberg_weights.detach().cpu().numpy().copy().reshape(-1)
+	k_to_g = model.kohonen_to_grossberg.detach().cpu().numpy().astype(np.int64)
 
 	eta_start = float(CPN_PARAMS.get("eta_start", 0.35))
 	eta_end = float(CPN_PARAMS.get("eta_end", 0.03))
 	alpha = float(CPN_PARAMS.get("alpha", 0.08))
-	if kohonen_ratio is None:
-		ratio = float(CPN_PARAMS.get("kohonen_ratio", 0.6))
+	if K_epoch_ratio is None:
+		ratio = float(CPN_PARAMS.get("K_epoch_ratio", 0.6))
 	else:
-		ratio = float(kohonen_ratio)
+		ratio = float(K_epoch_ratio)
 	ratio = float(np.clip(ratio, 1e-6, 1.0 - 1e-6))
 
 	total_epochs = max(1, int(epochs))
@@ -230,7 +242,8 @@ def train_model(
 	def _predict_with_weights(x_prep, w_k, w_g):
 		dists = np.linalg.norm(x_prep[:, None, :] - w_k[None, :, :], axis=2)
 		winners = np.argmin(dists, axis=1)
-		probs = w_g[winners]
+		g_winners = k_to_g[winners]
+		probs = w_g[g_winners]
 		return probs, winners
 
 	start_time = time.perf_counter()
@@ -261,7 +274,8 @@ def train_model(
 			y_i = y_train[idx]
 			dists = np.linalg.norm(kohonen_weights - x_i, axis=1)
 			winner = int(np.argmin(dists))
-			grossberg_weights[winner] = grossberg_weights[winner] + alpha * (y_i - grossberg_weights[winner])
+			g_winner = int(k_to_g[winner])
+			grossberg_weights[g_winner] = grossberg_weights[g_winner] + alpha * (y_i - grossberg_weights[g_winner])
 
 		train_probs, _ = _predict_with_weights(x_train_prep, kohonen_weights, grossberg_weights)
 		val_probs, _ = _predict_with_weights(x_val_prep, kohonen_weights, grossberg_weights)
@@ -309,17 +323,15 @@ def train_model(
 		val_losses = val_losses[:best_epoch + 1]
 		test_losses = test_losses[:best_epoch + 1]
 
-	if optimize_threshold:
+	if auto_threshold:
 		val_probs, _ = _predict_with_weights(x_val_prep, kohonen_weights, grossberg_weights)
 		model.decision_threshold = _best_threshold_from_probs(val_probs, y_val)
 		if verbose:
-			print(f"Optimized decision threshold from validation set: {model.decision_threshold:.3f}")
-	elif fixed_threshold is not None:
-		model.decision_threshold = float(np.clip(float(fixed_threshold), 0.0, 1.0))
+			print(f"Auto-tuned decision threshold on validation set: {model.decision_threshold:.3f}")
+	else:
+		model.decision_threshold = 0.5
 		if verbose:
 			print(f"Using fixed decision threshold: {model.decision_threshold:.3f}")
-	else:
-		model.decision_threshold = float(getattr(model, "decision_threshold", 0.5))
 
 	with torch.no_grad():
 		model.kohonen_weights.copy_(torch.from_numpy(kohonen_weights.astype(np.float32)))
@@ -380,6 +392,7 @@ def save_cpn_weights(model, file_prefix="cpn_weights"):
 	)
 	metadata = {
 		"n_kohonen": model.n_kohonen,
+		"n_grossberg": getattr(model, "n_grossberg", model.n_kohonen),
 		"input_size": model.input_size,
 		"output_size": model.output_size,
 		"input_mode": model.input_mode,
@@ -403,6 +416,7 @@ def load_cpn_weights(file_prefix="cpn_weights"):
 	arrays = np.load(npz_path)
 	model = CPN(
 		n_kohonen=int(metadata["n_kohonen"]),
+		n_grossberg=int(metadata.get("n_grossberg", metadata["n_kohonen"])),
 		input_size=int(metadata["input_size"]),
 		output_size=int(metadata["output_size"]),
 		input_mode=str(metadata.get("input_mode", "augmented_unit_sphere")),
@@ -419,6 +433,7 @@ def load_cpn_weights(file_prefix="cpn_weights"):
 __all__ = [
 	"CPN_ARCHITECTURES",
 	"CPN_PARAMS",
+	"CPN_MODE_SHORT",
 	"CPN",
 	"train_model",
 	"evaluate_model",

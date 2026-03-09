@@ -12,11 +12,23 @@ import time
 # ============================
 
 MLP_ARCHITECTURES = {
-    "MLP_1": [64, 64],                        
-    "MLP_2": [16, 32, 16],
-    "MLP_3": [32, 64, 32],
-    "MLP_4": [64, 128, 64],                          
+    "MLP_1": [],                        
+    "MLP_2": [],
+    "MLP_3": [],
+    "MLP_4": [64, 64],                          
     "MLP_5": [64, 128, 64],                  
+}
+
+
+# ============================
+# MLP Training Hyperparameters (easily modifiable)
+# ============================
+
+MLP_PARAMS = {
+    "epochs":     100,
+    "optimizer":  "adam",       # adam | sgd
+    "lr":         0.001,
+    "activation": "leaky_relu", # leaky_relu | relu | tanh
 }
 
 def get_best_device():
@@ -393,6 +405,7 @@ def plot_learning_curves(train_histories, title="Learning Curves", fig=None):
 
 __all__ = [
     "MLP_ARCHITECTURES",
+    "MLP_PARAMS",
     "MLP",
     "get_best_device",
     "prepare_data",
